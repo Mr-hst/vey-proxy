@@ -1,0 +1,54 @@
+# 借 GitHub Actions 的 Linux runner 编一次 vey-proxy，产出 musl 静态二进制。
+# 用途：部署机（Kylin V10，无外网、无 rustc、openssl 1.1.1f）无法自行编译，
+#       本机是 Windows-GNU 工具链也编不出 Linux 产物，故在云端编一次、人工摆渡回来。
+# 说明：只编译 VEY 开源源码，不含任何自研代码，无泄密面。
+name: build-vey-proxy
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: 取 VEY 源码（tag vey-proxy-v1.15.2）
+        run: |
+          curl -fsSL -o vey.zip https://github.com/VEY-OSS/vey/archive/refs/tags/vey-proxy-v1.15.2.zip
+          unzip -q vey.zip
+
+      # 构建前置（来自 VEY 自己的 .github/workflows/static.yml）
+      - name: 装 C 工具链与 capnp 代码生成器
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools capnproto pkg-config perl make cmake
+
+      - name: 装 Rust 与 musl target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      # 关掉默认的 python/c-ares/quic，只留 TLS 与 ICAP 必需项；
+      # vendored-openssl ⇒ OpenSSL 3 编进二进制，不依赖目标机 openssl 版本；
+      # vendored-c-ares ⇒ c-ares 也编进去，不依赖目标机 libcares。
+      - name: 编译（musl 静态）
+        working-directory: vey-vey-proxy-1.15.2
+        run: |
+          cargo build --release --target x86_64-unknown-linux-musl \
+            --no-default-features --features vendored-openssl,rustls-ring,vendored-c-ares
+
+      - name: 自证产物形态
+        working-directory: vey-vey-proxy-1.15.2
+        run: |
+          BIN=target/x86_64-unknown-linux-musl/release/vey-proxy
+          file "$BIN"
+          ldd "$BIN" || echo "ldd: 无动态依赖（静态）"
+          sha256sum "$BIN"
+          ./"$BIN" --version || true
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: vey-proxy-1.15.2-musl
+          path: vey-vey-proxy-1.15.2/target/x86_64-unknown-linux-musl/release/vey-proxy
+          if-no-files-found: error
