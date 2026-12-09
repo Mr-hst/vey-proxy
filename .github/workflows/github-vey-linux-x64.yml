@@ -1,0 +1,249 @@
+# ============================================================================
+# vey · 只打 Linux x86_64（静态 musl）——最快拿到 vey-dcgen / vey-proxy 用
+# ============================================================================
+# 为什么是 musl 而不是 gnu：静态二进制不依赖目标机 glibc（麒麟 V10 的 glibc 2.28
+# 跑不了 ubuntu-24.04 编出来的 gnu 产物），直接 cp 过去就能跑。
+#
+# 用法：放进任意 GitHub 仓库的 .github/workflows/xxx.yml → Actions → Run workflow
+#   · components：留空=全部 8 个；只想要 dcgen 就填 vey-dcgen（最快，约 2-4 分钟）
+#   · vey_ref：vey 源码 tag/分支（默认 vey-proxy-v1.15.3）
+# 产物：vey-<组件>-<版本>-x86_64-unknown-linux-musl.tar.gz + .sha256（artifacts 里下载）
+name: vey linux x86_64
+
+on:
+  workflow_dispatch:
+    inputs:
+      components:
+        description: '逗号分隔组件（留空=全部 8 个；只打 dcgen 填 vey-dcgen）'
+        required: false
+        default: ''
+      vey_ref:
+        description: 'vey 源码 ref（tag/分支/commit）'
+        required: false
+        default: 'vey-proxy-v1.15.3'
+  push:
+    tags:
+      - 'vey-x64-v*'
+
+env:
+  CARGO_TERM_COLOR: always
+  VEY_REPO: VEY-OSS/vey
+  VEY_REF: ${{ github.event.inputs.vey_ref || 'vey-proxy-v1.15.3' }}
+  TARGET: x86_64-unknown-linux-musl
+  PROFILE: musl
+
+jobs:
+  build:
+    name: build-x86_64-musl
+    runs-on: ubuntu-24.04
+    steps:
+      # workflow 自己拉 vey 源码：放任意仓库都能跑
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.VEY_REPO }}
+          ref: ${{ env.VEY_REF }}
+          submodules: true
+          path: vey-src
+      - name: Preflight
+        run: |
+          set -eu
+          echo "pwd=$(pwd)"
+          head -5 vey-src/Cargo.toml
+          echo "target=$TARGET profile=$PROFILE"
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+          target: x86_64-unknown-linux-musl
+      - name: Install deps
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config capnproto musl-tools libssl-dev libc-ares-dev
+      - name: Build + package
+        env:
+          COMPONENTS: ${{ github.event.inputs.components }}
+          VEY_SRC: ${{ github.workspace }}/vey-src
+          OUT_DIR: ${{ github.workspace }}/out/vey
+          ARCHIVE: tar.gz
+        run: |
+          set -euo pipefail
+          cat > /tmp/vey-build-package.sh <<'VEY_BUILD_SCRIPT'
+          #!/usr/bin/env bash
+          # ============================================================================
+          # vey 全家桶构建 + 打包助手（在 GitHub Actions 里、vey 仓库根目录执行）
+          #
+          # 由 .github/workflows/vey-all-packages.yml 调用；也可在任意 Linux 上手工跑：
+          #   TARGET=x86_64-unknown-linux-musl bash .github/vey-build-package.sh
+          #
+          # 入参（环境变量）：
+          #   TARGET            目标 triple（必填）
+          #   COMPONENTS        逗号分隔组件，空=全部 8 个
+          #   PROFILE           gnu | musl（决定 openssl 是否 vendored、分配器是否静态）
+          #   FEATURES_FOR_<组件>  可选：单独覆盖某组件的 features（组件名大写、连字符换下划线）
+          #   CARGO_WRAPPER     构建器替身（cross 时用于交叉编译）
+          #   ARCHIVE           tar.gz（默认）/ zip
+          # 产物：out/vey/vey-<组件>-<版本>-<target>.<ext> + .sha256 + MANIFEST.txt
+          set -euo pipefail
+
+          TARGET=${TARGET:?需要 TARGET（如 x86_64-unknown-linux-musl）}
+          COMPONENTS=${COMPONENTS:-}
+          PROFILE=${PROFILE:-gnu}
+          CARGO_CMD=${CARGO_WRAPPER:-cargo}
+          ARCHIVE=${ARCHIVE:-tar.gz}
+          OUT_DIR=${OUT_DIR:-out/vey}
+
+          ALL_COMPONENTS=(vey-proxy vey-dcgen vey-gateway vey-bench vey-iploc vey-keyless vey-statsd vey-mkcert)
+          if [ -n "$COMPONENTS" ]; then
+            IFS=',' read -r -a COMP_ARR <<< "$COMPONENTS"
+          else
+            COMP_ARR=("${ALL_COMPONENTS[@]}")
+          fi
+
+          die() { echo "[vey-build] 错误: $*" >&2; exit 1; }
+          note() { echo "[vey-build] $*"; }
+
+          command -v "$CARGO_CMD" >/dev/null 2>&1 || die "找不到 $CARGO_CMD"
+          # vey 源码根：优先 VEY_SRC（workflow 里 checkout 到 vey-src 时用），否则当前目录。
+          if [ -n "${VEY_SRC:-}" ]; then
+            cd "$VEY_SRC" || die "进不去 VEY_SRC=$VEY_SRC"
+          fi
+          [ -f Cargo.toml ] || die "当前目录没有 Cargo.toml（pwd=$(pwd)）；请设置 VEY_SRC 指向 vey 源码根，或在 vey 仓库根执行"
+
+          # cross 的构建容器里没有 capnproto，proto 的 build.rs 会直接失败：
+          # 用 Cross.toml 的 pre-build 钩子在容器里装（GitHub 构建实测踩过：
+          # "Failed to execute capnp --version: No such file or directory"）。
+          if [ "$CARGO_CMD" = cross ]; then
+            if [ ! -f Cross.toml ] || ! grep -q "pre-build" Cross.toml 2>/dev/null; then
+              cat > Cross.toml <<CROSS_EOF
+          [target.$TARGET]
+          pre-build = ["apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y capnproto"]
+          CROSS_EOF
+              note "已写 Cross.toml（cross 容器内安装 capnproto）"
+            fi
+          fi
+          mkdir -p "$OUT_DIR"
+          MANIFEST="$OUT_DIR/MANIFEST.txt"
+          [ -f "$MANIFEST" ] || echo "# built at $(date -u +%Y-%m-%dT%H:%M:%SZ) target=$TARGET" > "$MANIFEST"
+
+          # 每个组件的 features 必须包含它自己的「默认特性」里与运行相关的那几项，
+          # 否则会出现 lib/vey-rustls-provider 的 compile_error!("no rustls provider can be used")
+          # 或 openssl 链接口径不一致（2026-12-09 GitHub 构建实测踩过）：
+          #   proxy   : rustls-ring + quic + c-ares（上游 static.yml 同口径）
+          #   gateway : 默认 quic,rustls-ring —— 少了 rustls-ring 直接编译失败
+          #   bench   : 默认 quic,rustls-ring
+          #   keyless : 默认 rustls-ring
+          #   dcgen   : 只需 openssl
+          #   iploc/statsd/mkcert : 无 TLS 需要
+          features_for() {
+            local comp=$1 alloc="" base="" extra=""
+            if [ "$PROFILE" = musl ]; then
+              alloc="secure-vendored-mimalloc"
+            fi
+            base="vendored-openssl"
+            case "$comp" in
+              vey-proxy)             extra="rustls-ring,quic,vendored-c-ares" ;;
+              vey-gateway|vey-bench) extra="rustls-ring,quic" ;;
+              vey-keyless)           extra="rustls-ring" ;;
+              vey-dcgen|vey-mkcert)  extra="" ;;   # 只用 openssl（musl 静态必须 vendored）
+              *)                     base="" ;;   # iploc / statsd：不碰 TLS
+            esac
+            local out=""
+            for part in "$alloc" "$base" "$extra"; do
+              [ -n "$part" ] || continue
+              if [ -n "$out" ]; then out="$out,$part"; else out="$part"; fi
+            done
+            echo "$out"
+          }
+
+          component_version() {
+            sed -n 's/^version *= *"\([^"]*\)"/\1/p' "$1/Cargo.toml" | head -n1
+          }
+
+          for comp in "${COMP_ARR[@]}"; do
+            comp=$(echo "$comp" | xargs)
+            [ -n "$comp" ] || continue
+            [ -f "$comp/Cargo.toml" ] || die "组件目录不存在：$comp"
+            ver=$(component_version "$comp")
+            [ -n "$ver" ] || die "读不到 $comp 的版本"
+            override_var="FEATURES_FOR_$(echo "$comp" | tr 'a-z-' 'A-Z_')"
+            if [ -n "${!override_var:-}" ]; then
+              feat="${!override_var}"
+            else
+              feat=$(features_for "$comp")
+            fi
+
+            note "构建 $comp $ver ($TARGET) profile=$PROFILE features=${feat:-(none)}"
+            if [ -n "$feat" ]; then
+              "$CARGO_CMD" build --release --locked -p "$comp" --target "$TARGET" \
+                --no-default-features --features "$feat" || die "$comp 构建失败"
+            else
+              "$CARGO_CMD" build --release --locked -p "$comp" --target "$TARGET" --no-default-features \
+                || die "$comp 构建失败"
+            fi
+
+            bin="target/$TARGET/release/$comp"
+            [ -f "$bin" ] || die "未找到产物 $bin"
+            if command -v strip >/dev/null 2>&1; then strip "$bin" || true; fi
+
+            stage=$(mktemp -d)
+            cp "$bin" "$stage/$comp"
+            for f in LICENSE NOTICE; do [ -f "$f" ] && cp "$f" "$stage/$f"; done
+            [ -f "$comp/README.md" ] && cp "$comp/README.md" "$stage/README.md"
+            {
+              echo "app=$comp"
+              echo "version=$ver"
+              echo "target=$TARGET"
+              echo "features=$feat"
+              echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+              echo "source=VEY-OSS/vey (Apache-2.0)"
+            } > "$stage/PKGINFO"
+
+            base="vey-$comp-$ver-$TARGET"
+            out_abs="$(cd "$OUT_DIR" && pwd)/$base"
+            if [ "$ARCHIVE" = zip ]; then
+              ( cd "$stage" && zip -qr "$out_abs.zip" . ) || die "打包失败"
+              out="$OUT_DIR/$base.zip"
+            else
+              tar -czf "$out_abs.tar.gz" -C "$stage" . || die "打包失败"
+              out="$OUT_DIR/$base.tar.gz"
+            fi
+            rm -rf "$stage"
+
+            if command -v sha256sum >/dev/null 2>&1; then
+              hash=$(sha256sum "$out" | cut -d' ' -f1)
+            else
+              hash=$(shasum -a 256 "$out" | cut -d' ' -f1)
+            fi
+            echo "$hash  $(basename "$out")" > "$out.sha256"
+            echo "$hash  $(basename "$out")  $comp/$ver/$TARGET" >> "$MANIFEST"
+            note "完成 $(basename "$out") size=$(wc -c < "$out") sha256=$hash"
+          done
+
+          note "全部完成：$OUT_DIR"
+          VEY_BUILD_SCRIPT
+          bash /tmp/vey-build-package.sh
+      - name: Verify artifacts
+        run: |
+          set -eu
+          ls -lh out/vey/
+          cat out/vey/MANIFEST.txt
+          # 静态性抽查（有 readelf 就查 PT_INTERP）
+          tmp=$(mktemp -d)
+          for f in out/vey/*.tar.gz; do
+            [ -f "$f" ] || continue
+            tar -xzf "$f" -C "$tmp" || continue
+            bin=$(find "$tmp" -maxdepth 1 -type f -perm -u+x | head -n1)
+            [ -n "$bin" ] || continue
+            echo "--- $(basename "$f")"
+            ls -l "$bin"
+            if command -v readelf >/dev/null 2>&1; then
+              readelf -l "$bin" | grep -c INTERP || echo "  PT_INTERP=0（静态）"
+            fi
+            "$bin" --version 2>&1 | head -1 || true
+            rm -rf "$tmp"/* 
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vey-linux-x86_64-musl
+          path: out/vey/*
+          if-no-files-found: error
