@@ -1,0 +1,275 @@
+# ============================================================================
+# vey 全家桶 · 单文件打包 workflow（只上传这一个文件即可）
+# ============================================================================
+# 用法：
+#   1) github.com 上 Fork https://github.com/VEY-OSS/vey
+#   2) 把本文件放到 fork 的 .github/workflows/vey-all-packages.yml
+#   3) Actions → 「vey all packages」→ Run workflow
+#   4) 跑完在 run 页面下载 artifacts；打 tag vey-packages-v* 自动出 Release
+#
+# 覆盖目标（除 macOS 外全要，与 vey 上游 cross.yml / static.yml 一致）：
+#   Linux gnu 10 个：x86_64 / i686 / aarch64 / armv7(hf) / arm(hf) / arm(eabi) /
+#                    riscv64gc / powerpc64le / s390x / loongarch64（龙芯）
+#   Linux musl 2 个：x86_64（官方推荐静态）、aarch64（cross，尽力）
+#   Windows   2 个：x86_64-msvc（vcpkg 静态）、x86_64-gnu（mingw）
+# 组件 8 个：vey-proxy / vey-dcgen / vey-gateway / vey-bench / vey-iploc /
+#            vey-keyless / vey-statsd / vey-mkcert
+#
+# 构建脚本已内联（heredoc），不需要额外上传 .github/vey-build-package.sh。
+name: vey all packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      components:
+        description: '逗号分隔组件（留空=全部 8 个）'
+        required: false
+        default: ''
+      targets:
+        description: 'all / gnu / musl / windows（可组合）'
+        required: false
+        default: 'all'
+  push:
+    tags:
+      - 'vey-packages-v*'
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: linux-${{ matrix.target }}
+    if: contains(github.event.inputs.targets || 'all', 'all') || contains(github.event.inputs.targets || 'all', 'gnu') || contains(github.event.inputs.targets || 'all', 'musl')
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # ---- Linux gnu（动态，与目标机 glibc 绑定）----
+          - { target: x86_64-unknown-linux-gnu,      gcc: gcc,                       wrapper: '',      fp: 'vendored-openssl,rustls-ring,quic,vendored-c-ares', fd: 'vendored-openssl' }
+          - { target: i686-unknown-linux-gnu,        gcc: gcc-i686-linux-gnu,        wrapper: '',      fp: 'vendored-openssl,rustls-ring,quic,vendored-c-ares', fd: 'vendored-openssl' }
+          - { target: aarch64-unknown-linux-gnu,     gcc: gcc-aarch64-linux-gnu,     wrapper: '',      fp: 'vendored-openssl,rustls-ring,quic,vendored-c-ares', fd: 'vendored-openssl' }
+          - { target: armv7-unknown-linux-gnueabihf, gcc: gcc-arm-linux-gnueabihf,   wrapper: '',      fp: 'vendored-openssl,rustls-ring,quic,vendored-c-ares', fd: 'vendored-openssl' }
+          - { target: arm-unknown-linux-gnueabihf,   gcc: gcc-arm-linux-gnueabihf,   wrapper: '',      fp: 'vendored-openssl,rustls-ring,quic,vendored-c-ares', fd: 'vendored-openssl' }
+          - { target: arm-unknown-linux-gnueabi,     gcc: gcc-arm-linux-gnueabi,     wrapper: '',      fp: 'vendored-openssl,rustls-ring,quic,vendored-c-ares', fd: 'vendored-openssl' }
+          - { target: riscv64gc-unknown-linux-gnu,   gcc: gcc-riscv64-linux-gnu,     wrapper: '',      fp: 'vendored-openssl,rustls-ring,quic,vendored-c-ares', fd: 'vendored-openssl' }
+          - { target: powerpc64le-unknown-linux-gnu, gcc: gcc-powerpc64le-linux-gnu, wrapper: '',      fp: 'vendored-openssl,rustls-ring,quic,vendored-c-ares', fd: 'vendored-openssl' }
+          - { target: s390x-unknown-linux-gnu,       gcc: gcc-s390x-linux-gnu,       wrapper: '',      fp: 'vendored-openssl,rustls-ring,quic,vendored-c-ares', fd: 'vendored-openssl' }
+          - { target: loongarch64-unknown-linux-gnu, gcc: gcc-loongarch64-linux-gnu, wrapper: '',      fp: 'vendored-openssl,rustls-ring,quic,vendored-c-ares', fd: 'vendored-openssl' }
+          # ---- Linux musl（静态）----
+          - { target: x86_64-unknown-linux-musl,     gcc: musl-tools,                wrapper: '',      fp: 'secure-vendored-mimalloc,vendored-openssl,rustls-ring,quic,vendored-c-ares', fd: 'secure-vendored-mimalloc,vendored-openssl' }
+          - { target: aarch64-unknown-linux-musl,    gcc: musl-tools,                wrapper: cross,   fp: 'secure-vendored-mimalloc,vendored-openssl,rustls-ring,quic,vendored-c-ares', fd: 'secure-vendored-mimalloc,vendored-openssl' }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+          target: ${{ matrix.target }}
+      - name: Install deps
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config capnproto musl-tools libssl-dev libc-ares-dev ${{ matrix.gcc }}
+          if [ '${{ matrix.wrapper }}' = 'cross' ]; then
+            cargo install cross --git https://github.com/cross-rs/cross
+          fi
+      - name: Build + package
+        env:
+          TARGET: ${{ matrix.target }}
+          COMPONENTS: ${{ github.event.inputs.components }}
+          FEATURES_PROXY: ${{ matrix.fp }}
+          FEATURES_DEFAULT: ${{ matrix.fd }}
+          CARGO_WRAPPER: ${{ matrix.wrapper }}
+          ARCHIVE: tar.gz
+        run: |
+          set -euo pipefail
+          cat > /tmp/vey-build-package.sh <<'VEY_BUILD_SCRIPT'
+          #!/usr/bin/env bash
+          # ============================================================================
+          # vey 全家桶构建 + 打包助手（在 GitHub Actions 里、vey 仓库根目录执行）
+          #
+          # 由 .github/workflows/vey-all-packages.yml 调用；也可在任意 Linux 上手工跑：
+          #   TARGET=x86_64-unknown-linux-musl bash .github/vey-build-package.sh
+          #
+          # 入参（环境变量）：
+          #   TARGET            目标 triple（必填）
+          #   COMPONENTS        逗号分隔组件，空=全部 8 个
+          #   FEATURES_PROXY    vey-proxy 的 features（默认 vendored-openssl,rustls-ring,quic,vendored-c-ares）
+          #   FEATURES_DEFAULT  其它组件的 features（默认 vendored-openssl）
+          #   CARGO_WRAPPER     构建器替身（cross 时用于交叉编译）
+          #   ARCHIVE           tar.gz（默认）/ zip
+          # 产物：out/vey/vey-<组件>-<版本>-<target>.<ext> + .sha256 + MANIFEST.txt
+          set -euo pipefail
+
+          TARGET=${TARGET:?需要 TARGET（如 x86_64-unknown-linux-musl）}
+          COMPONENTS=${COMPONENTS:-}
+          FEATURES_PROXY=${FEATURES_PROXY:-vendored-openssl,rustls-ring,quic,vendored-c-ares}
+          FEATURES_DEFAULT=${FEATURES_DEFAULT:-vendored-openssl}
+          CARGO_CMD=${CARGO_WRAPPER:-cargo}
+          ARCHIVE=${ARCHIVE:-tar.gz}
+          OUT_DIR=${OUT_DIR:-out/vey}
+
+          ALL_COMPONENTS=(vey-proxy vey-dcgen vey-gateway vey-bench vey-iploc vey-keyless vey-statsd vey-mkcert)
+          if [ -n "$COMPONENTS" ]; then
+            IFS=',' read -r -a COMP_ARR <<< "$COMPONENTS"
+          else
+            COMP_ARR=("${ALL_COMPONENTS[@]}")
+          fi
+
+          die() { echo "[vey-build] 错误: $*" >&2; exit 1; }
+          note() { echo "[vey-build] $*"; }
+
+          command -v "$CARGO_CMD" >/dev/null 2>&1 || die "找不到 $CARGO_CMD"
+          [ -f Cargo.toml ] || die "请在 vey 仓库根目录执行（当前没有 Cargo.toml）"
+          mkdir -p "$OUT_DIR"
+          MANIFEST="$OUT_DIR/MANIFEST.txt"
+          [ -f "$MANIFEST" ] || echo "# built at $(date -u +%Y-%m-%dT%H:%M:%SZ) target=$TARGET" > "$MANIFEST"
+
+          component_version() {
+            sed -n 's/^version *= *"\([^"]*\)"/\1/p' "$1/Cargo.toml" | head -n1
+          }
+
+          for comp in "${COMP_ARR[@]}"; do
+            comp=$(echo "$comp" | xargs)
+            [ -n "$comp" ] || continue
+            [ -f "$comp/Cargo.toml" ] || die "组件目录不存在：$comp"
+            ver=$(component_version "$comp")
+            [ -n "$ver" ] || die "读不到 $comp 的版本"
+            feat=$FEATURES_DEFAULT
+            [ "$comp" = vey-proxy ] && feat=$FEATURES_PROXY
+
+            note "构建 $comp $ver ($TARGET) features=$feat"
+            "$CARGO_CMD" build --release --locked -p "$comp" --target "$TARGET" \
+              --no-default-features --features "$feat" || die "$comp 构建失败"
+
+            bin="target/$TARGET/release/$comp"
+            [ -f "$bin" ] || die "未找到产物 $bin"
+            if command -v strip >/dev/null 2>&1; then strip "$bin" || true; fi
+
+            stage=$(mktemp -d)
+            cp "$bin" "$stage/$comp"
+            for f in LICENSE NOTICE; do [ -f "$f" ] && cp "$f" "$stage/$f"; done
+            [ -f "$comp/README.md" ] && cp "$comp/README.md" "$stage/README.md"
+            {
+              echo "app=$comp"
+              echo "version=$ver"
+              echo "target=$TARGET"
+              echo "features=$feat"
+              echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+              echo "source=VEY-OSS/vey (Apache-2.0)"
+            } > "$stage/PKGINFO"
+
+            base="vey-$comp-$ver-$TARGET"
+            out_abs="$(cd "$OUT_DIR" && pwd)/$base"
+            if [ "$ARCHIVE" = zip ]; then
+              ( cd "$stage" && zip -qr "$out_abs.zip" . ) || die "打包失败"
+              out="$OUT_DIR/$base.zip"
+            else
+              tar -czf "$out_abs.tar.gz" -C "$stage" . || die "打包失败"
+              out="$OUT_DIR/$base.tar.gz"
+            fi
+            rm -rf "$stage"
+
+            if command -v sha256sum >/dev/null 2>&1; then
+              hash=$(sha256sum "$out" | cut -d' ' -f1)
+            else
+              hash=$(shasum -a 256 "$out" | cut -d' ' -f1)
+            fi
+            echo "$hash  $(basename "$out")" > "$out.sha256"
+            echo "$hash  $(basename "$out")  $comp/$ver/$TARGET" >> "$MANIFEST"
+            note "完成 $(basename "$out") size=$(wc -c < "$out") sha256=$hash"
+          done
+
+          note "全部完成：$OUT_DIR"
+          VEY_BUILD_SCRIPT
+          bash /tmp/vey-build-package.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vey-${{ matrix.target }}
+          path: out/vey/*
+          if-no-files-found: error
+  windows:
+    name: windows-${{ matrix.target }}
+    if: contains(github.event.inputs.targets || 'all', 'all') || contains(github.event.inputs.targets || 'all', 'windows')
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-pc-windows-msvc, kind: msvc }
+          - { target: x86_64-pc-windows-gnu,  kind: gnu  }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+          target: ${{ matrix.target }}
+      - name: Install capnp (msvc, vcpkg static)
+        if: matrix.kind == 'msvc'
+        shell: pwsh
+        env:
+          VCPKG_ROOT: C:\\vcpkg
+          VCPKGRS_TRIPLET: x64-windows-static
+        run: vcpkg install capnp:x64-windows-static
+      - name: Install capnp (gnu, chocolatey)
+        if: matrix.kind == 'gnu'
+        shell: pwsh
+        run: choco install capnproto -y --no-progress
+      - name: Build + package
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          COMPONENTS: ${{ github.event.inputs.components }}
+          VCPKG_ROOT: C:\\vcpkg
+          VCPKGRS_TRIPLET: x64-windows-static
+        run: |
+          $components = if ($env:COMPONENTS) { $env:COMPONENTS.Split(',') } else { @('vey-proxy','vey-dcgen','vey-gateway','vey-bench','vey-iploc','vey-keyless','vey-statsd','vey-mkcert') }
+          New-Item -ItemType Directory -Force -Path out/vey | Out-Null
+          $manifest = 'out/vey/MANIFEST.txt'
+          Set-Content $manifest "# built at $(Get-Date -Format o) target=$env:TARGET"
+          foreach ($c in $components) {
+            $c = $c.Trim(); if (-not $c) { continue }
+            $ver = (Select-String -Path "$c/Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+            $feat = if ($c -eq 'vey-proxy') { 'vendored-openssl,rustls-ring,quic,vendored-c-ares' } else { 'vendored-openssl' }
+            Write-Host "[build] $c $ver $env:TARGET features=$feat"
+            cargo build --release --locked -p $c --target $env:TARGET --no-default-features --features $feat
+            if ($LASTEXITCODE -ne 0) { throw "$c 构建失败" }
+            $bin = "target/$env:TARGET/release/$c.exe"
+            $stage = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+            New-Item -ItemType Directory -Force -Path $stage | Out-Null
+            Copy-Item $bin $stage
+            foreach ($f in @('LICENSE','NOTICE')) { if (Test-Path $f) { Copy-Item $f $stage } }
+            @("app=$c","version=$ver","target=$env:TARGET","features=$feat") | Set-Content (Join-Path $stage 'PKGINFO')
+            $base = "vey-$c-$ver-$env:TARGET"
+            Compress-Archive -Path (Join-Path $stage '*') -DestinationPath "out/vey/$base.zip" -Force
+            Remove-Item $stage -Recurse -Force
+            $h = (Get-FileHash "out/vey/$base.zip" -Algorithm SHA256).Hash.ToLower()
+            "$h  $base.zip" | Set-Content "out/vey/$base.zip.sha256"
+            "$h  $base.zip  $c/$ver/$env:TARGET" | Add-Content $manifest
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vey-${{ matrix.target }}
+          path: out/vey/*
+          if-no-files-found: error
+
+  release:
+    name: attach to release
+    needs: [linux, windows]
+    if: startsWith(github.ref, 'refs/tags/vey-packages-v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/**/*
+          generate_release_notes: true
