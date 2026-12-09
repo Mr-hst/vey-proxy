@@ -1,21 +1,23 @@
 # ============================================================================
-# vey 全家桶 · 单文件打包 workflow（只上传这一个文件即可）
+# vey 全家桶 · 单文件打包 workflow（放到任意 GitHub 仓库即可，不需要 fork vey）
 # ============================================================================
+# 为什么这样设计：workflow 自己用 actions/checkout 从 github.com 取 VEY-OSS/vey 源码，
+# 所以你可以把它放进**任何**仓库（自己的、空的都行），不依赖本仓库里有没有 vey。
+#
 # 用法：
-#   1) github.com 上 Fork https://github.com/VEY-OSS/vey
-#   2) 把本文件放到 fork 的 .github/workflows/vey-all-packages.yml
-#   3) Actions → 「vey all packages」→ Run workflow
-#   4) 跑完在 run 页面下载 artifacts；打 tag vey-packages-v* 自动出 Release
+#   1) 把本文件放到仓库的 .github/workflows/vey-all-packages.yml（任意仓库）
+#   2) Actions → 「vey all packages」→ Run workflow
+#      · components：留空=全部 8 个（vey-proxy/vey-dcgen/vey-gateway/vey-bench/
+#        vey-iploc/vey-keyless/vey-statsd/vey-mkcert）
+#      · targets：all / gnu / musl / windows（可组合）
+#      · vey_ref：vey 源码 tag/分支/commit（默认 vey-proxy-v1.15.3）
+#   3) 跑完在该 run 页面下载 artifacts；打 tag vey-packages-v* 自动出 Release
 #
 # 覆盖目标（除 macOS 外全要，与 vey 上游 cross.yml / static.yml 一致）：
-#   Linux gnu 10 个：x86_64 / i686 / aarch64 / armv7(hf) / arm(hf) / arm(eabi) /
-#                    riscv64gc / powerpc64le / s390x / loongarch64（龙芯）
-#   Linux musl 2 个：x86_64（官方推荐静态）、aarch64（cross，尽力）
-#   Windows   2 个：x86_64-msvc（vcpkg 静态）、x86_64-gnu（mingw）
-# 组件 8 个：vey-proxy / vey-dcgen / vey-gateway / vey-bench / vey-iploc /
-#            vey-keyless / vey-statsd / vey-mkcert
-#
-# 构建脚本已内联（heredoc），不需要额外上传 .github/vey-build-package.sh。
+#   Linux gnu 10：x86_64 / i686 / aarch64 / armv7(hf) / arm(hf) / arm(eabi) /
+#                 riscv64gc / powerpc64le / s390x / loongarch64（龙芯）
+#   Linux musl 2：x86_64（官方推荐静态）、aarch64（cross，尽力）
+#   Windows   2 ：x86_64-msvc（vcpkg 静态）、x86_64-gnu（mingw）
 name: vey all packages
 
 on:
@@ -29,6 +31,10 @@ on:
         description: 'all / gnu / musl / windows（可组合）'
         required: false
         default: 'all'
+      vey_ref:
+        description: 'vey 源码 ref（tag/分支/commit）'
+        required: false
+        default: 'vey-proxy-v1.15.3'
   push:
     tags:
       - 'vey-packages-v*'
@@ -38,6 +44,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  VEY_REPO: VEY-OSS/vey
+  VEY_REF: ${{ github.event.inputs.vey_ref || 'vey-proxy-v1.15.3' }}
 
 jobs:
   linux:
@@ -49,23 +57,34 @@ jobs:
       matrix:
         include:
           # ---- Linux gnu（动态，与目标机 glibc 绑定）----
-          - { target: x86_64-unknown-linux-gnu,      gcc: gcc,                       wrapper: '',      fp: 'vendored-openssl,rustls-ring,quic,vendored-c-ares', fd: 'vendored-openssl' }
-          - { target: i686-unknown-linux-gnu,        gcc: gcc-i686-linux-gnu,        wrapper: '',      fp: 'vendored-openssl,rustls-ring,quic,vendored-c-ares', fd: 'vendored-openssl' }
-          - { target: aarch64-unknown-linux-gnu,     gcc: gcc-aarch64-linux-gnu,     wrapper: '',      fp: 'vendored-openssl,rustls-ring,quic,vendored-c-ares', fd: 'vendored-openssl' }
-          - { target: armv7-unknown-linux-gnueabihf, gcc: gcc-arm-linux-gnueabihf,   wrapper: '',      fp: 'vendored-openssl,rustls-ring,quic,vendored-c-ares', fd: 'vendored-openssl' }
-          - { target: arm-unknown-linux-gnueabihf,   gcc: gcc-arm-linux-gnueabihf,   wrapper: '',      fp: 'vendored-openssl,rustls-ring,quic,vendored-c-ares', fd: 'vendored-openssl' }
-          - { target: arm-unknown-linux-gnueabi,     gcc: gcc-arm-linux-gnueabi,     wrapper: '',      fp: 'vendored-openssl,rustls-ring,quic,vendored-c-ares', fd: 'vendored-openssl' }
-          - { target: riscv64gc-unknown-linux-gnu,   gcc: gcc-riscv64-linux-gnu,     wrapper: '',      fp: 'vendored-openssl,rustls-ring,quic,vendored-c-ares', fd: 'vendored-openssl' }
-          - { target: powerpc64le-unknown-linux-gnu, gcc: gcc-powerpc64le-linux-gnu, wrapper: '',      fp: 'vendored-openssl,rustls-ring,quic,vendored-c-ares', fd: 'vendored-openssl' }
-          - { target: s390x-unknown-linux-gnu,       gcc: gcc-s390x-linux-gnu,       wrapper: '',      fp: 'vendored-openssl,rustls-ring,quic,vendored-c-ares', fd: 'vendored-openssl' }
-          - { target: loongarch64-unknown-linux-gnu, gcc: gcc-loongarch64-linux-gnu, wrapper: '',      fp: 'vendored-openssl,rustls-ring,quic,vendored-c-ares', fd: 'vendored-openssl' }
+          - { target: x86_64-unknown-linux-gnu,      gcc: gcc,                       wrapper: '',    fp: 'vendored-openssl,rustls-ring,quic,vendored-c-ares', fd: 'vendored-openssl' }
+          - { target: i686-unknown-linux-gnu,        gcc: gcc-i686-linux-gnu,        wrapper: '',    fp: 'vendored-openssl,rustls-ring,quic,vendored-c-ares', fd: 'vendored-openssl' }
+          - { target: aarch64-unknown-linux-gnu,     gcc: gcc-aarch64-linux-gnu,     wrapper: '',    fp: 'vendored-openssl,rustls-ring,quic,vendored-c-ares', fd: 'vendored-openssl' }
+          - { target: armv7-unknown-linux-gnueabihf, gcc: gcc-arm-linux-gnueabihf,   wrapper: '',    fp: 'vendored-openssl,rustls-ring,quic,vendored-c-ares', fd: 'vendored-openssl' }
+          - { target: arm-unknown-linux-gnueabihf,   gcc: gcc-arm-linux-gnueabihf,   wrapper: '',    fp: 'vendored-openssl,rustls-ring,quic,vendored-c-ares', fd: 'vendored-openssl' }
+          - { target: arm-unknown-linux-gnueabi,     gcc: gcc-arm-linux-gnueabi,     wrapper: '',    fp: 'vendored-openssl,rustls-ring,quic,vendored-c-ares', fd: 'vendored-openssl' }
+          - { target: riscv64gc-unknown-linux-gnu,   gcc: gcc-riscv64-linux-gnu,     wrapper: '',    fp: 'vendored-openssl,rustls-ring,quic,vendored-c-ares', fd: 'vendored-openssl' }
+          - { target: powerpc64le-unknown-linux-gnu, gcc: gcc-powerpc64le-linux-gnu, wrapper: '',    fp: 'vendored-openssl,rustls-ring,quic,vendored-c-ares', fd: 'vendored-openssl' }
+          - { target: s390x-unknown-linux-gnu,       gcc: gcc-s390x-linux-gnu,       wrapper: '',    fp: 'vendored-openssl,rustls-ring,quic,vendored-c-ares', fd: 'vendored-openssl' }
+          - { target: loongarch64-unknown-linux-gnu, gcc: gcc-loongarch64-linux-gnu, wrapper: '',    fp: 'vendored-openssl,rustls-ring,quic,vendored-c-ares', fd: 'vendored-openssl' }
           # ---- Linux musl（静态）----
-          - { target: x86_64-unknown-linux-musl,     gcc: musl-tools,                wrapper: '',      fp: 'secure-vendored-mimalloc,vendored-openssl,rustls-ring,quic,vendored-c-ares', fd: 'secure-vendored-mimalloc,vendored-openssl' }
-          - { target: aarch64-unknown-linux-musl,    gcc: musl-tools,                wrapper: cross,   fp: 'secure-vendored-mimalloc,vendored-openssl,rustls-ring,quic,vendored-c-ares', fd: 'secure-vendored-mimalloc,vendored-openssl' }
+          - { target: x86_64-unknown-linux-musl,     gcc: musl-tools,                wrapper: '',    fp: 'secure-vendored-mimalloc,vendored-openssl,rustls-ring,quic,vendored-c-ares', fd: 'secure-vendored-mimalloc,vendored-openssl' }
+          - { target: aarch64-unknown-linux-musl,    gcc: musl-tools,                wrapper: cross, fp: 'secure-vendored-mimalloc,vendored-openssl,rustls-ring,quic,vendored-c-ares', fd: 'secure-vendored-mimalloc,vendored-openssl' }
     steps:
+      # 关键：workflow 自己 checkout vey 源码到 vey-src（不依赖 workflow 所在仓库）
       - uses: actions/checkout@v4
         with:
+          repository: ${{ env.VEY_REPO }}
+          ref: ${{ env.VEY_REF }}
           submodules: true
+          path: vey-src
+      - name: Preflight
+        run: |
+          set -eu
+          echo "pwd=$(pwd)"
+          ls -la
+          echo "--- vey-src/Cargo.toml ---"
+          head -5 vey-src/Cargo.toml
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
@@ -86,6 +105,8 @@ jobs:
           FEATURES_DEFAULT: ${{ matrix.fd }}
           CARGO_WRAPPER: ${{ matrix.wrapper }}
           ARCHIVE: tar.gz
+          VEY_SRC: ${{ github.workspace }}/vey-src
+          OUT_DIR: ${{ github.workspace }}/out/vey
         run: |
           set -euo pipefail
           cat > /tmp/vey-build-package.sh <<'VEY_BUILD_SCRIPT'
@@ -125,7 +146,11 @@ jobs:
           note() { echo "[vey-build] $*"; }
 
           command -v "$CARGO_CMD" >/dev/null 2>&1 || die "找不到 $CARGO_CMD"
-          [ -f Cargo.toml ] || die "请在 vey 仓库根目录执行（当前没有 Cargo.toml）"
+          # vey 源码根：优先 VEY_SRC（workflow 里 checkout 到 vey-src 时用），否则当前目录。
+          if [ -n "${VEY_SRC:-}" ]; then
+            cd "$VEY_SRC" || die "进不去 VEY_SRC=$VEY_SRC"
+          fi
+          [ -f Cargo.toml ] || die "当前目录没有 Cargo.toml（pwd=$(pwd)）；请设置 VEY_SRC 指向 vey 源码根，或在 vey 仓库根执行"
           mkdir -p "$OUT_DIR"
           MANIFEST="$OUT_DIR/MANIFEST.txt"
           [ -f "$MANIFEST" ] || echo "# built at $(date -u +%Y-%m-%dT%H:%M:%SZ) target=$TARGET" > "$MANIFEST"
@@ -206,7 +231,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          repository: ${{ env.VEY_REPO }}
+          ref: ${{ env.VEY_REF }}
           submodules: true
+          path: vey-src
+      - name: Preflight
+        shell: pwsh
+        run: |
+          Write-Host "pwd=$(Get-Location)"
+          Get-ChildItem
+          Get-Content vey-src/Cargo.toml -TotalCount 5
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
@@ -224,15 +258,17 @@ jobs:
         run: choco install capnproto -y --no-progress
       - name: Build + package
         shell: pwsh
+        working-directory: vey-src
         env:
           TARGET: ${{ matrix.target }}
           COMPONENTS: ${{ github.event.inputs.components }}
           VCPKG_ROOT: C:\\vcpkg
           VCPKGRS_TRIPLET: x64-windows-static
         run: |
+          $outDir = Join-Path $env:GITHUB_WORKSPACE 'out/vey'
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
           $components = if ($env:COMPONENTS) { $env:COMPONENTS.Split(',') } else { @('vey-proxy','vey-dcgen','vey-gateway','vey-bench','vey-iploc','vey-keyless','vey-statsd','vey-mkcert') }
-          New-Item -ItemType Directory -Force -Path out/vey | Out-Null
-          $manifest = 'out/vey/MANIFEST.txt'
+          $manifest = Join-Path $outDir 'MANIFEST.txt'
           Set-Content $manifest "# built at $(Get-Date -Format o) target=$env:TARGET"
           foreach ($c in $components) {
             $c = $c.Trim(); if (-not $c) { continue }
@@ -248,10 +284,10 @@ jobs:
             foreach ($f in @('LICENSE','NOTICE')) { if (Test-Path $f) { Copy-Item $f $stage } }
             @("app=$c","version=$ver","target=$env:TARGET","features=$feat") | Set-Content (Join-Path $stage 'PKGINFO')
             $base = "vey-$c-$ver-$env:TARGET"
-            Compress-Archive -Path (Join-Path $stage '*') -DestinationPath "out/vey/$base.zip" -Force
+            Compress-Archive -Path (Join-Path $stage '*') -DestinationPath (Join-Path $outDir "$base.zip") -Force
             Remove-Item $stage -Recurse -Force
-            $h = (Get-FileHash "out/vey/$base.zip" -Algorithm SHA256).Hash.ToLower()
-            "$h  $base.zip" | Set-Content "out/vey/$base.zip.sha256"
+            $h = (Get-FileHash (Join-Path $outDir "$base.zip") -Algorithm SHA256).Hash.ToLower()
+            "$h  $base.zip" | Set-Content (Join-Path $outDir "$base.zip.sha256")
             "$h  $base.zip  $c/$ver/$env:TARGET" | Add-Content $manifest
           }
       - uses: actions/upload-artifact@v4
