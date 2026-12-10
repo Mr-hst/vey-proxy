@@ -75,7 +75,7 @@ jobs:
           - { target: aarch64-unknown-linux-musl,    gcc: musl-tools,                wrapper: cross, profile: musl }
     steps:
       # 自己取 vey 源码：放到 vey-src，不依赖 workflow 所在仓库
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           repository: ${{ env.VEY_REPO }}
           ref: ${{ env.VEY_REF }}
@@ -146,7 +146,10 @@ jobs:
           die() { echo "[vey-build] 错误: $*" >&2; exit 1; }
           note() { echo "[vey-build] $*"; }
 
-          command -v "$CARGO_CMD" >/dev/null 2>&1 || die "找不到 $CARGO_CMD"
+          # FEATURES_DUMP=1 只推导 features（不需要 cargo），供 CI 排障用。
+          if [ "${FEATURES_DUMP:-0}" != 1 ]; then
+            command -v "$CARGO_CMD" >/dev/null 2>&1 || die "找不到 $CARGO_CMD"
+          fi
           # vey 源码根：优先 VEY_SRC（workflow 里 checkout 到 vey-src 时用），否则当前目录。
           if [ -n "${VEY_SRC:-}" ]; then
             cd "$VEY_SRC" || die "进不去 VEY_SRC=$VEY_SRC"
@@ -169,35 +172,62 @@ jobs:
           MANIFEST="$OUT_DIR/MANIFEST.txt"
           [ -f "$MANIFEST" ] || echo "# built at $(date -u +%Y-%m-%dT%H:%M:%SZ) target=$TARGET" > "$MANIFEST"
 
-          # 每个组件的 features 必须包含它自己的「默认特性」里与运行相关的那几项，
-          # 否则会出现 lib/vey-rustls-provider 的 compile_error!("no rustls provider can be used")
-          # 或 openssl 链接口径不一致（2026-12-09 GitHub 构建实测踩过）：
-          #   proxy   : rustls-ring + quic + c-ares（上游 static.yml 同口径）
-          #   gateway : 默认 quic,rustls-ring —— 少了 rustls-ring 直接编译失败
-          #   bench   : 默认 quic,rustls-ring
-          #   keyless : 默认 rustls-ring
-          #   dcgen   : 只需 openssl
-          #   iploc/statsd/mkcert : 无 TLS 需要
-          features_for() {
-            local comp=$1 alloc="" base="" extra=""
-            if [ "$PROFILE" = musl ]; then
-              alloc="secure-vendored-mimalloc"
-            fi
-            base="vendored-openssl"
+          # features 必须是「该组件 Cargo.toml 里真实存在的」交集，两个方向都踩过坑：
+          #   ① 少了 rustls-ring ⇒ lib/vey-rustls-provider compile_error!("no rustls provider can be used")；
+          #   ② 多了它没有的 feature ⇒ "the package 'vey-mkcert' does not contain this feature:
+          #      secure-vendored-mimalloc"（vey-mkcert 根本没有 mimalloc）。
+          # 所以：desired_features() 只给「期望」，features_for() 用 Cargo.toml 的 [features] 过滤。
+          feature_exists() {
+            local comp=$1 feat=$2
+            awk -v want="$feat" '
+              /^\[features\]/ { insec = 1; next }
+              /^\[/           { insec = 0 }
+              insec && $0 ~ "^[ \t]*" want "[ \t]*=" { found = 1 }
+              END { exit(found ? 0 : 1) }
+            ' "$comp/Cargo.toml"
+          }
+
+          # desired_features 给出「期望」的 features（是否真实存在交由 features_for 过滤）。
+          desired_features() {
+            local comp=$1 alloc="" base="vendored-openssl" extra=""
+            [ "$PROFILE" = musl ] && alloc="secure-vendored-mimalloc"
             case "$comp" in
               vey-proxy)             extra="rustls-ring,quic,vendored-c-ares" ;;
               vey-gateway|vey-bench) extra="rustls-ring,quic" ;;
               vey-keyless)           extra="rustls-ring" ;;
-              vey-dcgen|vey-mkcert)  extra="" ;;   # 只用 openssl（musl 静态必须 vendored）
+              vey-dcgen)             extra="" ;;   # 只有 openssl（musl 静态要 vendored）
+              vey-mkcert)            extra="" ;;   # 无 mimalloc / 无 TLS
               *)                     base="" ;;   # iploc / statsd：不碰 TLS
             esac
-            local out=""
-            for part in "$alloc" "$base" "$extra"; do
-              [ -n "$part" ] || continue
-              if [ -n "$out" ]; then out="$out,$part"; else out="$part"; fi
+            echo "$alloc,$base,$extra"
+          }
+
+          # 调试用：FEATURES_DUMP=1 只打印每个组件算出来的 features 然后退出（CI 排障用）。
+          features_dump_if_requested() {
+            [ "${FEATURES_DUMP:-0}" = 1 ] || return 0
+            local c
+            for c in "${ALL_COMPONENTS[@]}"; do
+              printf '%s %s -> %s\n' "$PROFILE" "$c" "$(features_for "$c")"
+            done
+            exit 0
+          }
+
+          features_for() {
+            local comp=$1 part p out=""
+            IFS=',' read -r -a want_list <<< "$(desired_features "$comp")"
+            for p in "${want_list[@]}"; do
+              p=$(echo "$p" | xargs)
+              [ -n "$p" ] || continue
+              if feature_exists "$comp" "$p"; then
+                if [ -n "$out" ]; then out="$out,$p"; else out="$p"; fi
+              else
+                echo "[vey-build] $comp 的 Cargo.toml 没有 feature $p，已跳过" >&2
+              fi
             done
             echo "$out"
           }
+
+          features_dump_if_requested
 
           component_version() {
             sed -n 's/^version *= *"\([^"]*\)"/\1/p' "$1/Cargo.toml" | head -n1
@@ -266,7 +296,7 @@ jobs:
           note "全部完成：$OUT_DIR"
           VEY_BUILD_SCRIPT
           bash /tmp/vey-build-package.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: vey-${{ matrix.target }}
           path: out/vey/*
@@ -278,7 +308,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/vey-packages-v')
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v5
         with:
           path: artifacts
       - uses: softprops/action-gh-release@v2
