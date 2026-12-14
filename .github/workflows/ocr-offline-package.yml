@@ -1,0 +1,155 @@
+
+          Get-ChildItem package\wheels | Measure-Object | ForEach-Object { Write-Host "wheel 文件数：$($_.Count)" }
+
+      - name: 下载神经网络模型
+        run: |
+          New-Item -ItemType Directory -Force package\models | Out-Null
+          Get-Content models.txt | Where-Object { $_ -and $_ -notmatch '^\s*#' } | ForEach-Object {
+            $name, $url = $_ -split '\s+', 2
+            $tar = Join-Path $env:TEMP "$name.tar"
+            Write-Host "下载 $name <- $url"
+            curl.exe -fL --retry 5 --retry-delay 3 -o $tar $url
+            if ($LASTEXITCODE -ne 0) { throw "模型下载失败：$url（可更新 models.txt 里的直链）" }
+            New-Item -ItemType Directory -Force "package\models\$name" | Out-Null
+            tar.exe -xf $tar -C "package\models\$name" --strip-components=1
+            if ($LASTEXITCODE -ne 0) { throw "模型解压失败：$name" }
+          }
+
+      - name: 组装包
+        run: |
+          Copy-Item server.py, requirements.txt, start.cmd, setup.cmd, verify.ps1, README.md package
+          "paddleocr==2.9.1 / paddlepaddle==2.6.2 / Python 3.10 x64" | Out-File -Encoding utf8 package\BUILD.txt
+          "commit=${{ github.sha }}" | Out-File -Append -Encoding utf8 package\BUILD.txt
+          "builtAt=$(Get-Date -Format o)" | Out-File -Append -Encoding utf8 package\BUILD.txt
+          "version=${{ steps.ver.outputs.version }}" | Out-File -Append -Encoding utf8 package\BUILD.txt
+
+      - name: 离线自检（不联网，用 wheels 装 venv 并导入）
+        run: |
+          python -m venv venv-test
+          .\venv-test\Scripts\python.exe -m pip install --no-index --find-links=package\wheels --disable-pip-version-check -r requirements.txt
+          if ($LASTEXITCODE -ne 0) { throw "离线安装失败：wheels 不完整" }
+          .\venv-test\Scripts\python.exe -c "import paddle,paddleocr;print('paddle',paddle.__version__,'paddleocr',paddleocr.__version__)"
+          if ($LASTEXITCODE -ne 0) { throw "导入 paddleocr 失败" }
+
+      - name: 生成 SHA256SUMS.txt
+        run: |
+          $pkg = (Resolve-Path package).Path
+          $lines = Get-ChildItem package -Recurse -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | Sort-Object FullName | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            $rel = $_.FullName.Substring($pkg.Length + 1).Replace('\', '/')
+            "$hash  $rel"
+          }
+          $lines | Out-File -Encoding ascii package\SHA256SUMS.txt
+          Write-Host ("SHA256SUMS 行数：" + $lines.Count)
+
+      - name: 打 zip
+        run: |
+          $zip = "ocr-sidecar-win-x64-${{ steps.ver.outputs.version }}.zip"
+          tar.exe -a -c -f $zip -C package .
+          if ($LASTEXITCODE -ne 0) { throw "打包失败" }
+          Write-Host ("产物：" + $zip + " (" + [Math]::Round((Get-Item $zip).Length / 1MB, 1) + " MB)")
+
+      - name: 上传 Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ocr-sidecar-win-x64-${{ steps.ver.outputs.version }}
+          path: deploy/ocr-sidecar/ocr-sidecar-win-x64-*.zip
+          retention-days: 30
+
+  linux:
+    name: Linux x86_64 离线包
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+        working-directory: deploy/ocr-sidecar
+    steps:
+      - name: 取代码
+        uses: actions/checkout@v4
+
+      - name: 装 Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: 解析版本号
+        id: ver
+        run: |
+          v="${{ github.event.inputs.version }}"
+          if [ -z "$v" ]; then v="${{ github.ref_name }}"; v="${v#ocr-sidecar-v}"; fi
+          if [ -z "$v" ]; then v="0.1.0"; fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "版本号：$v"
+
+      - name: 下载 wheel
+        run: |
+          mkdir -p package/wheels
+          python -m pip install --upgrade pip
+          python -m pip download -d package/wheels -r requirements.txt
+
+      - name: 下载神经网络模型
+        run: |
+          mkdir -p package/models
+          while read -r name url; do
+            case "$name" in ''|'#'*) continue ;; esac
+            echo "下载 $name <- $url"
+            curl -fL --retry 5 --retry-delay 3 -o "/tmp/$name.tar" "$url"
+            mkdir -p "package/models/$name"
+            tar -xf "/tmp/$name.tar" -C "package/models/$name" --strip-components=1
+          done < models.txt
+
+      - name: 组装包
+        run: |
+          cp server.py requirements.txt start.sh setup.sh README.md package/
+          {
+            echo "paddleocr==2.9.1 / paddlepaddle==2.6.2 / Python 3.10 x86_64"
+            echo "commit=${{ github.sha }}"
+            echo "builtAt=$(date -Iseconds)"
+            echo "version=${{ steps.ver.outputs.version }}"
+          } > package/BUILD.txt
+
+      - name: 离线自检
+        run: |
+          python -m venv venv-test
+          ./venv-test/bin/python -m pip install --no-index --find-links=package/wheels --disable-pip-version-check -r requirements.txt
+          ./venv-test/bin/python -c "import paddle,paddleocr;print('paddle',paddle.__version__,'paddleocr',paddleocr.__version__)"
+
+      - name: 生成 SHA256SUMS.txt
+        run: |
+          cd package
+          find . -type f ! -name SHA256SUMS.txt | sort | sed 's|^./||' | while read -r f; do
+            sha256sum "$f"
+          done > SHA256SUMS.txt
+          wc -l SHA256SUMS.txt
+
+      - name: 打 tar.gz
+        run: |
+          tar -czf "ocr-sidecar-linux-x64-${{ steps.ver.outputs.version }}.tar.gz" -C package .
+          ls -lh ocr-sidecar-linux-x64-*.tar.gz
+
+      - name: 上传 Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ocr-sidecar-linux-x64-${{ steps.ver.outputs.version }}
+          path: deploy/ocr-sidecar/ocr-sidecar-linux-x64-*.tar.gz
+          retention-days: 30
+
+  release:
+    name: 打标签时发布 Release
+    if: startsWith(github.ref, 'refs/tags/ocr-sidecar-v')
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: 下载产物
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ocr-sidecar-*
+          merge-multiple: true
+          path: dist
+
+      - name: 发布
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
