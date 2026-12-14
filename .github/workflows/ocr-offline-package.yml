@@ -1,4 +1,66 @@
+# 构建 OCR 侧车的离线安装包（Windows x64 / Linux x86_64）。
+#
+# 为什么放在 GitHub Actions 里跑：
+#   内网没有 PyPI 代理、也访问不了外网；托管 runner 可以访问 PyPI 与 PaddleOCR 模型站，
+#   在这里完成「下载 wheel + 下载模型 + 组装 + 离线自检 + 打包 + 上传」，
+#   产物作为 Artifact（或 Release 资产）带回内网，目标机不再需要任何网络。
+#
+# 触发方式：
+#   1. Actions 页面手动 Run workflow（可填版本号）；
+#   2. 推 ocr-sidecar-v0.1.0 这类标签，自动出 Release 资产。
 
+name: ocr-offline-package
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "包版本号（写进 BUILD.txt 与产物文件名）"
+        required: false
+        default: "0.1.0"
+  push:
+    tags: ["ocr-sidecar-v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ocr-offline-package-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows x64 离线包
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: powershell
+        working-directory: deploy/ocr-sidecar
+    steps:
+      - name: 取代码
+        uses: actions/checkout@v4
+
+      - name: 装 Python 3.10（必须与 wheel 的 cp310 标签一致）
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: 解析版本号
+        id: ver
+        run: |
+          $v = "${{ github.event.inputs.version }}"
+          if (-not $v) { $v = "${{ github.ref_name }}" -replace '^ocr-sidecar-v', '' }
+          if (-not $v) { $v = "0.1.0" }
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+          Write-Host "版本号：$v"
+
+      - name: 下载 wheel（离线安装用）
+        run: |
+          New-Item -ItemType Directory -Force package\wheels | Out-Null
+          python -m pip install --upgrade pip
+          python -m pip download -d package\wheels -r requirements.txt
+          if ($LASTEXITCODE -ne 0) { throw "pip download 失败" }
           Get-ChildItem package\wheels | Measure-Object | ForEach-Object { Write-Host "wheel 文件数：$($_.Count)" }
 
       - name: 下载神经网络模型
