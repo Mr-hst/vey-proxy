@@ -112,10 +112,15 @@ jobs:
             if (Test-Path $p) { Remove-Item -Recurse -Force $p }
           }
           New-Item -ItemType Directory -Force (Join-Path $dst 'Lib\site-packages') | Out-Null
-          # 带上 VC++ 2015-2022 运行库（Win7 系统可能没有新的 MSVCP140.dll；onnxruntime 的 pyd 直接依赖它）
-          foreach ($dll in @('msvcp140.dll','msvcp140_1.dll','vcruntime140.dll','vcruntime140_1.dll')) {
-            $srcDll = Join-Path $env:SystemRoot ("System32\" + $dll)
-            if (Test-Path $srcDll) { Copy-Item $srcDll (Join-Path $dst $dll) -Force }
+          # 不要从 Win10 runner 的 System32 复制 msvcp140.dll（14.52 导入 CreateFile2/GetSystemTimePreciseAsFileTime，Win7 报 127）；
+          # 也不要覆盖便携 Python 自带的 Win7 兼容 vcruntime140/140_1；msvcp140 在预装依赖后从 shapely.libs（VS2019 14.29）复制。
+          # 仅在便携 Python 缺少 vcruntime140(_1) 时才回退复制 runner 的版本（它们不导入 Win8+ API；msvcp140 绝不从 runner 复制）。
+          foreach ($dll in @('vcruntime140.dll','vcruntime140_1.dll')) {
+            $pDll = Join-Path $dst $dll
+            if (-not (Test-Path $pDll)) {
+              $srcDll = Join-Path $env:SystemRoot ("System32\" + $dll)
+              if (Test-Path $srcDll) { Copy-Item $srcDll $pDll -Force }
+            }
           }
           & (Join-Path $dst 'python.exe') -c "import sys, venv, ensurepip, ssl, sqlite3, ctypes; print(sys.version); print('bundled python ok')"
           if ($LASTEXITCODE -ne 0) { throw '内置 Python 不可用或缺少 venv/ensurepip' }
@@ -127,6 +132,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw '内置 Python ensurepip 初始化失败' }
           & $py -m pip install --no-index --find-links=package\wheels --disable-pip-version-check --no-warn-script-location -r requirements-win7.txt
           if ($LASTEXITCODE -ne 0) { throw '预装 OCR 依赖失败' }
+          # Win7 兼容 MSVC 运行库：shapely 2.0.6 自带 VS2019 14.29.30154 的 msvcp140（Win7 可加载），
+          # 不能用 Win10 runner System32 的 14.52（导入 Win8+ API，Win7 加载 onnxruntime pyd 时报“找不到指定的程序”）。
+          $shapelyLibs = Join-Path (Resolve-Path package).Path 'python\Lib\site-packages\shapely.libs'
+          $msvcp = Get-ChildItem $shapelyLibs -Filter 'msvcp140-*.dll' -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $msvcp) { throw '未找到 shapely.libs\msvcp140-*.dll（Win7 兼容运行库）' }
+          Copy-Item $msvcp.FullName (Join-Path (Resolve-Path package).Path 'python\msvcp140.dll') -Force
+          Write-Host ("msvcp140 for Win7: " + $msvcp.Name + " " + $msvcp.VersionInfo.FileVersion)
+          # shapely.libs 的 msvcp140 依赖 mangled 名称的 vcruntime140_1-*.dll；连同它一起放到 python 目录（与 msvcp140 同目录）才能加载。
+          Get-ChildItem $shapelyLibs -Filter 'vcruntime140_1-*.dll' -ErrorAction SilentlyContinue | ForEach-Object {
+            Copy-Item $_.FullName (Join-Path (Resolve-Path package).Path ('python\' + $_.Name)) -Force
+            Write-Host ("vcruntime140_1 for Win7 msvcp140: " + $_.Name)
+          }
           & $py -c "import onnxruntime, numpy, cv2, rapidocr_onnxruntime; print('bundled preinstalled deps ok')"
           if ($LASTEXITCODE -ne 0) { throw '预装 OCR 依赖导入失败' }
           & $py -c "import onnxruntime; print('onnxruntime', onnxruntime.__version__); assert onnxruntime.__version__ == '1.13.1', onnxruntime.__version__"
@@ -138,8 +155,11 @@ jobs:
           [IO.File]::WriteAllText($checkPath, $check, (New-Object Text.UTF8Encoding($false)))
           & $py $checkPath $pyd
           $rc = $LASTEXITCODE
+          & $py $checkPath (Join-Path (Resolve-Path package).Path 'python\msvcp140.dll')
+          $rc2 = $LASTEXITCODE
           Remove-Item -Force $checkPath -ErrorAction SilentlyContinue
           if ($rc -ne 0) { throw 'onnxruntime pyd 导入表含 Win8+ API，Win7 无法加载' }
+          if ($rc2 -ne 0) { throw 'python\msvcp140.dll 导入表含 Win8+ API，Win7 无法加载' }
 
       - name: 离线装 venv 并生成 LOCK.txt
         working-directory: deploy/ocr-sidecar
