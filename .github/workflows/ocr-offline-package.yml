@@ -272,14 +272,17 @@ jobs:
           GH_TOKEN: "${{ github.token }}"
         run: |
           set -euo pipefail
+          for i in 1 2 3; do
+            if curl -fsSL --compressed --retry 5 --retry-all-errors --retry-delay 3 --connect-timeout 30 \
+              -H "Authorization: Bearer $GH_TOKEN" -H "User-Agent: ocr-sidecar-packaging" \
+              "https://api.github.com/repos/astral-sh/python-build-standalone/releases?per_page=20" \
+              -o /tmp/ocr-python-releases.json; then break; fi
+            sleep 5
+          done
+          test -s /tmp/ocr-python-releases.json
           python3 - <<'PY' > /tmp/ocr-python-url.txt
-          import json, os, urllib.request
-          req = urllib.request.Request(
-              "https://api.github.com/repos/astral-sh/python-build-standalone/releases?per_page=20",
-              headers={"User-Agent": "ocr-sidecar-packaging", "Authorization": "Bearer " + (os.environ.get("GH_TOKEN") or "")},
-          )
-          with urllib.request.urlopen(req, timeout=60) as r:
-              rels = json.load(r)
+          import json
+          rels = json.load(open('/tmp/ocr-python-releases.json', encoding='utf-8'))
           for rel in rels:
               for a in rel.get("assets", []):
                   n = a.get("name", "")
@@ -289,7 +292,11 @@ jobs:
           PY
           url=$(cat /tmp/ocr-python-url.txt)
           echo "portable python url: $url"
-          curl -fsSL "$url" -o /tmp/ocr-python-standalone.tar.gz
+          for i in 1 2 3; do
+            if curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 --connect-timeout 30 "$url" -o /tmp/ocr-python-standalone.tar.gz; then break; fi
+            sleep 5
+          done
+          test -s /tmp/ocr-python-standalone.tar.gz
           rm -rf package/python
           mkdir -p package/python
           tar -xzf /tmp/ocr-python-standalone.tar.gz -C package/python --strip-components=1
