@@ -171,6 +171,7 @@ jobs:
       - name: 上传 Artifact（目录：下载即单层 zip）
         uses: actions/upload-artifact@v4
         with:
+          include-hidden-files: true
           name: ocr-sidecar-win7-x64-onnx-v4-${{ steps.ver.outputs.version }}
           path: deploy/ocr-sidecar/package
           retention-days: 30
