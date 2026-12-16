@@ -178,18 +178,6 @@ jobs:
           & (Join-Path $pkg 'python\python.exe') --version
           Write-Host ("打包规范校验通过：Python 已内置，侧车含 GIF 兜底，SHA 覆盖 " + $all.Count + " 个文件")
 
-      - name: 校验打包规范（内置 Python + 侧车修复 + SHA 全覆盖）
-        working-directory: deploy/ocr-sidecar
-        run: |
-          test -x package/python/bin/python3 || { echo '打包规范违规：缺少内置 Python（package/python/bin/python3）'; exit 1; }
-          grep -q 'def _decode_image(' package/server.py || { echo '打包规范违规：server.py 缺少 GIF/Pillow 解码兜底 _decode_image'; exit 1; }
-          expected=$(find package \( -type f -o -type l \) ! -name SHA256SUMS.txt | wc -l)
-          actual=$(wc -l < package/SHA256SUMS.txt)
-          if [ "$expected" -ne "$actual" ]; then echo "打包规范违规：SHA256SUMS 覆盖不完整（文件 $expected 个，清单 $actual 行）"; exit 1; fi
-          package/python/bin/python3 --version
-          (cd package && sha256sum -c SHA256SUMS.txt --quiet)
-          echo "打包规范校验通过：Python 已内置，侧车含 GIF 兜底，SHA 覆盖 $expected 个文件"
-
       - name: 上传 Artifact（目录：下载即单层 zip）
         uses: actions/upload-artifact@v4
         with:
@@ -357,6 +345,18 @@ jobs:
 
       # 同上：上传 package 目录让 Actions Artifact 下载即为单层 zip（解压后直接是包文件）；
       # 需要 Linux 的 .tar.gz 时用 Release 资产（打标签触发 release job，会从目录重新打单层 tar.gz）。
+      - name: 校验打包规范（内置 Python + 侧车修复 + SHA 全覆盖）
+        working-directory: deploy/ocr-sidecar
+        run: |
+          test -x package/python/bin/python3 || { echo '打包规范违规：缺少内置 Python（package/python/bin/python3）'; exit 1; }
+          grep -q 'def _decode_image(' package/server.py || { echo '打包规范违规：server.py 缺少 GIF/Pillow 解码兜底 _decode_image'; exit 1; }
+          expected=$(find package \( -type f -o -type l \) ! -name SHA256SUMS.txt | wc -l)
+          actual=$(wc -l < package/SHA256SUMS.txt)
+          if [ "$expected" -ne "$actual" ]; then echo "打包规范违规：SHA256SUMS 覆盖不完整（文件 $expected 个，清单 $actual 行）"; exit 1; fi
+          package/python/bin/python3 --version
+          (cd package && sha256sum -c SHA256SUMS.txt --quiet)
+          echo "打包规范校验通过：Python 已内置，侧车含 GIF 兜底，SHA 覆盖 $expected 个文件"
+
       - name: 上传 Artifact（目录：下载即单层 zip）
         uses: actions/upload-artifact@v4
         with:
