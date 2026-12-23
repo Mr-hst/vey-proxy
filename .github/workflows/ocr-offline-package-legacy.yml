@@ -1,0 +1,365 @@
+# OCR 旧系统离线包（Tesseract x86，目标 Windows XP SP3 / Server 2003 SP2 / Server 2008 SP2，x86 与 x64）
+#
+# 为什么单独一个工作流：
+#   现有 Win / Win7 包依赖 Python 3.10 / 3.8 + rapidocr + onnxruntime（只有 x64，最低 Win7+），
+#   XP / Server 2003 / Server 2008（非 R2，内核 6.0）以及 32 位系统都装不了、跑不了。
+#   这里换成 Tesseract 3.x（原生 x86，单目录便携：tesseract.exe + DLL + 语言数据），
+#   由 legacy（Go 1.11.13）扫描端的 ocr.mode=command 按需子进程调用，不需要常驻服务。
+#
+# 产物（Actions 里上传目录，下载即单层 zip；根目录就是包内容）：
+#   tesseract\tesseract.exe、tesseract\*.dll、tesseract\tessdata\{chi_sim,eng,osd}.traineddata
+#   ocr.cmd、verify.cmd、sample-test.png、README.txt、BUILD.txt、SHA256SUMS.txt
+#
+# 触发：
+#   1. Actions 页面 Run workflow（可改版本 / Tesseract 安装包地址 / 语言数据地址）；
+#   2. 推 ocr-legacy-v* 标签，自动发 Release（zip + .sha256）。
+#
+# 重要口径：
+#   托管 runner 是 Windows Server 2022+。工作流的自检只能证明「包在 runner 上能跑」，
+#   不能证明「能在 XP / 2003 / 2008 上跑」——老系统兼容性必须在真机 / VM 上按 verify.cmd 验收。
+#   默认 Tesseract 3.05.02 x86 安装包地址若不可达或真机不兼容，直接改 workflow_dispatch 输入
+#   （tesseract_url / tesseract_label / tessdata_base_url）重跑，不需要改本文件。
+
+name: ocr-offline-package (legacy x86 tesseract)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "包版本号（写进 BUILD.txt 与产物文件名）"
+        required: false
+        default: "0.1.0"
+      tesseract_url:
+        description: "Tesseract x86 安装包地址（默认 UB Mannheim 3.05.02 32 位）"
+        required: false
+        default: "https://digi.bib.uni-mannheim.de/tesseract/tesseract-ocr-setup-3.05.02-20180621.exe"
+      tesseract_label:
+        description: "Tesseract 版本标签（写进 BUILD.txt 与文件名说明）"
+        required: false
+        default: "3.05.02"
+      tessdata_base_url:
+        description: "语言数据根地址（chi_sim / eng / osd.traineddata）"
+        required: false
+        default: "https://raw.githubusercontent.com/tesseract-ocr/tessdata/main"
+  push:
+    tags: ["ocr-legacy-v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ocr-legacy-package-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  OCR_LANGS: "chi_sim+eng"
+  TESSDATA_LANGS: "chi_sim eng osd"
+
+jobs:
+  win-x86:
+    name: Windows x86（Tesseract 便携包）
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: 取代码
+        uses: actions/checkout@v4
+
+      - name: 解析版本号
+        id: ver
+        run: |
+          $v = "${{ github.event.inputs.version }}"
+          if (-not $v) { $v = "${{ github.ref_name }}" -replace '^ocr-legacy-v', '' }
+          if (-not $v) { $v = "0.1.0" }
+          $label = "${{ github.event.inputs.tesseract_label }}"
+          if (-not $label) { $label = "3.05.02" }
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+          "label=$label" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+          Write-Host "包版本：$v（Tesseract 标签：$label）"
+
+      - name: 下载 Tesseract x86 安装包
+        id: dl
+        run: |
+          $url = "${{ github.event.inputs.tesseract_url }}"
+          if (-not $url) { $url = "https://digi.bib.uni-mannheim.de/tesseract/tesseract-ocr-setup-3.05.02-20180621.exe" }
+          New-Item -ItemType Directory -Force .build | Out-Null
+          $setup = ".build\tesseract-setup.exe"
+          $ok = $false
+          for ($i = 1; $i -le 3; $i++) {
+            curl.exe -fL --retry 5 --retry-all-errors --retry-delay 3 --connect-timeout 30 -A "ocr-legacy-packaging" -o $setup $url
+            if ($LASTEXITCODE -eq 0 -and (Test-Path $setup) -and ((Get-Item $setup).Length -gt 1000000)) { $ok = $true; break }
+            Start-Sleep -Seconds 5
+          }
+          if (-not $ok) { throw "Tesseract 安装包下载失败：$url" }
+          $sha = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
+          "url=$url" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+          "sha256=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+          Write-Host ("安装包：" + (Get-Item $setup).Length + " 字节 sha256=" + $sha)
+
+      - name: 安装并提取便携文件
+        run: |
+          New-Item -ItemType Directory -Force package\tesseract | Out-Null
+          try {
+            Start-Process -FilePath (Resolve-Path .build\tesseract-setup.exe).Path -ArgumentList '/S' -Wait -PassThru | Out-Null
+          } catch {
+            Write-Warning "静默安装失败，改用 7z 解包：$($_.Exception.Message)"
+          }
+          $found = $null
+          foreach ($r in @("${env:ProgramFiles(x86)}\Tesseract-OCR", "$env:ProgramFiles\Tesseract-OCR")) {
+            if ($r -and (Test-Path (Join-Path $r 'tesseract.exe'))) { $found = $r; break }
+          }
+          if (-not $found) {
+            New-Item -ItemType Directory -Force .build\tess7z | Out-Null
+            $sevenZip = (Get-Command 7z -ErrorAction SilentlyContinue).Source
+            if (-not $sevenZip) { $sevenZip = "C:\Program Files\7-Zip\7z.exe" }
+            if (-not (Test-Path $sevenZip)) { throw "未找到 7z，且静默安装未产出 tesseract.exe" }
+            & $sevenZip x -y "-o.build\tess7z" .build\tesseract-setup.exe | Out-Null
+            $exe = Get-ChildItem .build\tess7z -Recurse -Filter 'tesseract.exe' -File | Select-Object -First 1
+            if (-not $exe) { throw "无法从安装包提取 tesseract.exe（/S 静默安装与 7z 解包都失败）" }
+            $found = $exe.DirectoryName
+          }
+          Write-Host "Tesseract 目录：$found"
+          Copy-Item (Join-Path $found 'tesseract.exe') package\tesseract -Force
+          Get-ChildItem $found -Filter '*.dll' -File | Copy-Item -Destination package\tesseract -Force
+          if (Test-Path (Join-Path $found 'tessdata')) {
+            New-Item -ItemType Directory -Force package\tesseract\tessdata | Out-Null
+            Copy-Item (Join-Path $found 'tessdata\*') package\tesseract\tessdata -Recurse -Force
+          }
+          if (-not (Test-Path package\tesseract\tesseract.exe)) { throw "包内缺少 tesseract.exe" }
+          $env:TESSDATA_PREFIX = (Resolve-Path package\tesseract\tessdata -ErrorAction SilentlyContinue).Path
+          & .\package\tesseract\tesseract.exe --version
+          if ($LASTEXITCODE -ne 0) { throw "tesseract.exe 无法启动（exit=$LASTEXITCODE）" }
+
+      - name: 下载语言数据（chi_sim / eng / osd）
+        run: |
+          $base = "${{ github.event.inputs.tessdata_base_url }}"
+          if (-not $base) { $base = "https://raw.githubusercontent.com/tesseract-ocr/tessdata/main" }
+          $base = $base.TrimEnd('/')
+          New-Item -ItemType Directory -Force package\tesseract\tessdata | Out-Null
+          $lines = @()
+          foreach ($lang in ($env:TESSDATA_LANGS -split ' ')) {
+            $dst = "package\tesseract\tessdata\$lang.traineddata"
+            $ok = $false
+            for ($i = 1; $i -le 3; $i++) {
+              curl.exe -fL --retry 5 --retry-all-errors --retry-delay 3 --connect-timeout 30 -A "ocr-legacy-packaging" -o $dst "$base/$lang.traineddata"
+              if ($LASTEXITCODE -eq 0 -and (Test-Path $dst) -and ((Get-Item $dst).Length -gt 100000)) { $ok = $true; break }
+              Start-Sleep -Seconds 5
+            }
+            if (-not $ok) { throw "语言数据下载失败：$base/$lang.traineddata" }
+            $h = (Get-FileHash $dst -Algorithm SHA256).Hash.ToLower()
+            $lines += "model_$lang=sha256:$h bytes=$((Get-Item $dst).Length)"
+            Write-Host ("{0} {1} 字节" -f $lang, (Get-Item $dst).Length)
+          }
+          $lines | Out-File -Encoding ascii .build\models.txt
+          $env:TESSDATA_PREFIX = (Resolve-Path package\tesseract\tessdata).Path
+          & .\package\tesseract\tesseract.exe --list-langs 2>&1 | Out-Host
+          if ($LASTEXITCODE -ne 0) { throw "tesseract --list-langs 失败（语言数据不可用）" }
+
+      - name: 生成示例图（System.Drawing，Windows PowerShell 5.1）
+        shell: powershell
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          $bmp = New-Object System.Drawing.Bitmap 560, 160
+          $g = [System.Drawing.Graphics]::FromImage($bmp)
+          $g.Clear([System.Drawing.Color]::White)
+          $font = New-Object System.Drawing.Font 'Arial', 36, ([System.Drawing.FontStyle]::Bold)
+          $g.DrawString('12345 TEST', $font, [System.Drawing.Brushes]::Black, 20, 45)
+          $g.Dispose()
+          $bmp.Save((Join-Path (Get-Location) 'package\sample-test.png'), [System.Drawing.Imaging.ImageFormat]::Png)
+          $bmp.Dispose()
+          if (-not (Test-Path 'package\sample-test.png')) { throw 'sample-test.png 生成失败' }
+
+      - name: 生成包内脚本与说明（ASCII，XP 记事本 / cmd 可直接用）
+        run: |
+          $ocr = @(
+            '@echo off',
+            'rem ocr.cmd IMAGE [OUTBASE] -- run Tesseract on one image (manual smoke only)',
+            'setlocal',
+            'if "%~1"=="" goto usage',
+            'set "BASE=%~dp0tesseract"',
+            'set "TESSDATA_PREFIX=%BASE%\tessdata"',
+            'if "%~2"=="" ( set "OUT=%~dpn1.out" ) else ( set "OUT=%~2" )',
+            '"%BASE%\tesseract.exe" "%~1" "%OUT%" -l chi_sim+eng --psm 6',
+            'exit /b %errorlevel%',
+            ':usage',
+            'echo usage: ocr.cmd IMAGE [OUTBASE]',
+            'exit /b 2'
+          )
+          Set-Content -Path package\ocr.cmd -Value $ocr -Encoding ASCII
+
+          $verify = @(
+            '@echo off',
+            'rem verify.cmd -- offline self-test for the legacy OCR package (ASCII only)',
+            'setlocal',
+            'set "BASE=%~dp0tesseract"',
+            'set "TESSDATA_PREFIX=%BASE%\tessdata"',
+            'if not exist "%BASE%\tesseract.exe" ( echo [FAIL] tesseract.exe missing & exit /b 1 )',
+            'if not exist "%BASE%\tessdata\chi_sim.traineddata" ( echo [FAIL] chi_sim.traineddata missing & exit /b 1 )',
+            '"%BASE%\tesseract.exe" --version',
+            'if errorlevel 1 goto fail',
+            '"%BASE%\tesseract.exe" --list-langs',
+            'if errorlevel 1 goto fail',
+            'if not exist "%~dp0sample-test.png" ( echo [FAIL] sample-test.png missing & exit /b 1 )',
+            'if exist "%TEMP%\ocr-legacy-verify.txt" del /q "%TEMP%\ocr-legacy-verify.txt" >nul 2>nul',
+            '"%BASE%\tesseract.exe" "%~dp0sample-test.png" "%TEMP%\ocr-legacy-verify" -l chi_sim+eng --psm 6',
+            'if errorlevel 1 goto fail',
+            'if not exist "%TEMP%\ocr-legacy-verify.txt" goto fail',
+            'for %%A in ("%TEMP%\ocr-legacy-verify.txt") do if %%~zA EQU 0 goto fail',
+            'type "%TEMP%\ocr-legacy-verify.txt"',
+            'echo [OK] tesseract self-test passed',
+            'exit /b 0',
+            ':fail',
+            'echo [FAIL] tesseract self-test failed',
+            'exit /b 1'
+          )
+          Set-Content -Path package\verify.cmd -Value $verify -Encoding ASCII
+
+          $readme = @(
+            'OCR legacy offline package (Tesseract x86)',
+            'Target: Windows XP SP3 / Server 2003 SP2 / Server 2008 SP2 (x86 native, x64 via WOW64)',
+            '',
+            'Contents:',
+            '  tesseract\tesseract.exe       Tesseract OCR engine (x86)',
+            '  tesseract\*.dll               runtime DLLs shipped by the installer',
+            '  tesseract\tessdata\*.traineddata  chi_sim / eng / osd language data',
+            '  ocr.cmd                       manual one-image wrapper',
+            '  verify.cmd                    offline self-test (run this first on the target machine)',
+            '  sample-test.png               sample image used by verify.cmd',
+            '  BUILD.txt, SHA256SUMS.txt     build metadata and checksums',
+            '',
+            'Usage by the legacy scanner (ocr command mode):',
+            '  set TESSDATA_PREFIX=<package>\tesseract\tessdata',
+            '  "<package>\tesseract\tesseract.exe" <image> <outbase> -l chi_sim+eng --psm 6',
+            '  then read <outbase>.txt (UTF-8) and feed it to keyword matching',
+            '',
+            'Notes:',
+            '  - Built on a hosted Windows runner. verify.cmd passing on the runner does NOT',
+            '    prove Windows XP / 2003 / 2008 compatibility. Run verify.cmd on a real target',
+            '    machine or VM before claiming support.',
+            '  - Tesseract 3.x accuracy for Chinese print is lower than PP-OCR; record the',
+            '    measured differences in the parity / difference list.',
+            '  - If Tesseract fails to start on the target OS, rerun the workflow_dispatch with',
+            '    another tesseract_url / tessdata_base_url input (no workflow edit needed).',
+            ''
+          )
+          Set-Content -Path package\README.txt -Value $readme -Encoding ASCII
+          foreach ($f in @('package\ocr.cmd','package\verify.cmd','package\README.txt','package\sample-test.png')) {
+            if (-not (Test-Path $f)) { throw "生成失败：$f" }
+          }
+
+      - name: 检查 tesseract.exe PE 头并生成 BUILD.txt
+        id: pe
+        run: |
+          $exe = 'package\tesseract\tesseract.exe'
+          $b = [System.IO.File]::ReadAllBytes((Resolve-Path $exe).Path)
+          $peOff = [BitConverter]::ToInt32($b, 0x3C)
+          $machine = [BitConverter]::ToUInt16($b, $peOff + 4)
+          $opt = $peOff + 24
+          $osMaj = [BitConverter]::ToUInt16($b, $opt + 40)
+          $osMin = [BitConverter]::ToUInt16($b, $opt + 42)
+          $subMaj = [BitConverter]::ToUInt16($b, $opt + 48)
+          $subMin = [BitConverter]::ToUInt16($b, $opt + 50)
+          $peText = "machine=0x{0:X4} os={1}.{2} subsystem={3}.{4}" -f $machine, $osMaj, $osMin, $subMaj, $subMin
+          Write-Host "tesseract.exe PE：$peText"
+          if ($machine -ne 0x14c) { Write-Warning "tesseract.exe 不是 32 位 PE（期望 machine=0x14c）" }
+          if (($subMaj -gt 5) -or ($subMaj -eq 5 -and $subMin -gt 2)) {
+            Write-Warning "tesseract.exe 的 PE 子系统版本高于 5.2：Windows XP / Server 2003 加载器会拒绝；请在真机上确认，必要时改 tesseract_url 重打"
+          }
+          $models = @(Get-Content .build\models.txt -ErrorAction SilentlyContinue)
+          $build = @(
+            "package=ocr-legacy-win-x86-tesseract-${{ steps.ver.outputs.version }}",
+            "version=${{ steps.ver.outputs.version }}",
+            "engine=tesseract",
+            "tesseract_label=${{ steps.ver.outputs.label }}",
+            "tesseract_url=${{ steps.dl.outputs.url }}",
+            "tesseract_sha256=${{ steps.dl.outputs.sha256 }}",
+            "tesseract_pe=$peText",
+            "langs=chi_sim+eng",
+            "tessdata_base_url=${{ github.event.inputs.tessdata_base_url }}"
+          ) + $models + @(
+            "target=Windows XP SP3 / Server 2003 SP2 / Server 2008 SP2 (x86, x64 via WOW64)",
+            "runner=${{ runner.os }} (${{ runner.name }})",
+            "commit=${{ github.sha }}",
+            "builtAt=$((Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'))",
+            "note=legacy OS compatibility must be verified on a real XP/2003/2008 machine or VM"
+          )
+          Set-Content -Path package\BUILD.txt -Value $build -Encoding UTF8
+          Get-Content package\BUILD.txt | Out-Host
+
+      - name: 运行包内自检 verify.cmd（runner 上）
+        run: |
+          $out = & cmd /c "package\verify.cmd" 2>&1
+          $code = $LASTEXITCODE
+          $out | Out-Host
+          if ($code -ne 0) { throw "verify.cmd 自检失败（exit=$code）" }
+          Write-Host "runner 自检通过（注意：不等于 XP / 2003 / 2008 真机通过）"
+
+      - name: 生成 SHA256SUMS.txt
+        run: |
+          $pkg = (Resolve-Path package).Path
+          $files = Get-ChildItem package -Recurse -File -Force | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | Sort-Object FullName
+          $lines = $files | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            $rel = $_.FullName.Substring($pkg.Length + 1).Replace('\', '/')
+            "$hash  $rel"
+          }
+          $lines | Out-File -Encoding ascii package\SHA256SUMS.txt
+          Write-Host ("SHA256SUMS 行数：" + $lines.Count)
+
+      - name: 校验打包规范
+        run: |
+          $pkg = (Resolve-Path package).Path
+          foreach ($rel in @('tesseract\tesseract.exe','tesseract\tessdata\chi_sim.traineddata','tesseract\tessdata\eng.traineddata','tesseract\tessdata\osd.traineddata','ocr.cmd','verify.cmd','sample-test.png','README.txt','BUILD.txt')) {
+            if (-not (Test-Path (Join-Path $pkg $rel))) { throw "打包规范违规：缺少 $rel" }
+          }
+          $all = @(Get-ChildItem package -Recurse -File -Force | Where-Object { $_.Name -ne 'SHA256SUMS.txt' })
+          $sums = @(Get-Content package\SHA256SUMS.txt | Where-Object { $_.Trim() -ne '' })
+          if ($all.Count -ne $sums.Count) { throw "打包规范违规：SHA256SUMS 覆盖不完整（文件 $($all.Count) 个，清单 $($sums.Count) 行）" }
+          foreach ($line in $sums) {
+            $parts = $line -split '  ', 2
+            if ($parts.Count -ne 2) { throw "SHA256SUMS 行格式非法：$line" }
+            $fp = Join-Path $pkg ($parts[1].Replace('/', '\'))
+            $actual = (Get-FileHash $fp -Algorithm SHA256).Hash.ToLower()
+            if ($actual -ne $parts[0]) { throw "SHA256 校验失败：$($parts[1])" }
+          }
+          Write-Host ("打包规范校验通过：SHA 覆盖 " + $all.Count + " 个文件，逐条校验一致")
+
+      - name: 上传 Artifact（目录：下载即单层 zip）
+        uses: actions/upload-artifact@v4
+        with:
+          include-hidden-files: true
+          name: ocr-legacy-win-x86-tesseract-${{ steps.ver.outputs.version }}
+          path: package
+          retention-days: 30
+
+  release:
+    name: 打标签时发布 Release
+    if: startsWith(github.ref, 'refs/tags/ocr-legacy-v')
+    needs: [win-x86]
+    runs-on: ubuntu-latest
+    steps:
+      - name: 下载产物
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ocr-legacy-win-x86-tesseract-*
+          merge-multiple: true
+          path: pkg
+
+      - name: 打成单层 zip 并生成 sha256
+        run: |
+          set -euo pipefail
+          ver="${GITHUB_REF_NAME#ocr-legacy-v}"
+          name="ocr-legacy-win-x86-tesseract-${ver}"
+          (cd pkg && zip -qr "../${name}.zip" .)
+          sha256sum "${name}.zip" > "${name}.zip.sha256"
+          ls -lh "${name}.zip" "${name}.zip.sha256"
+
+      - name: 发布
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            ocr-legacy-win-x86-tesseract-*.zip
+            ocr-legacy-win-x86-tesseract-*.zip.sha256
+          generate_release_notes: true
